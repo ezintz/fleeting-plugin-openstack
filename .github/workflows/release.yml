@@ -24,6 +24,12 @@ jobs:
   # SLSA3 Go builder: compiles one binary per arch in a hardened runner
   # and uploads the binary + signed in-toto provenance attestation to the
   # GitHub release. Consumers verify with `slsa-verifier`.
+  #
+  # The one reference in this repository deliberately left on a version tag
+  # rather than a commit SHA: the generator records the ref it ran as the
+  # builder ID inside the provenance, and slsa-verifier matches that against
+  # a semver builder ID. Pinned by SHA the build still runs, and nothing
+  # downstream can verify what it produced.
   build:
     needs: setup
     permissions:
@@ -53,9 +59,9 @@ jobs:
       packages: write   # Push to GHCR
       id-token: write   # OIDC token for cosign keyless signing
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
@@ -74,14 +80,27 @@ jobs:
             chmod +x "dist/linux/${arch}/plugin"
           done
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Pinned, not @latest: this step runs with packages:write and
+      # id-token:write, so whatever it installs can push and cosign-sign
+      # images under this repository's name. @latest hands that authority
+      # to whatever upstream happens to have merged that morning.
+      #
+      # The pin is a pseudo-version because fleeting-artifact publishes no
+      # semver tags; it names the commit, and the Go checksum database
+      # verifies the contents against it on every install. Bump it
+      # deliberately: `go list -m gitlab.com/gitlab-org/fleeting/fleeting-artifact@latest`
+      # prints the current one.
       - name: Install fleeting-artifact
-        run: go install gitlab.com/gitlab-org/fleeting/fleeting-artifact/...@latest
+        env:
+          FLEETING_ARTIFACT_VERSION: v0.0.0-20260908171408-c00f7f9fe914
+        run: |
+          go install "gitlab.com/gitlab-org/fleeting/fleeting-artifact/...@${FLEETING_ARTIFACT_VERSION}"
 
       - name: Push multi-arch OCI image
         env:
@@ -119,7 +138,7 @@ jobs:
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
             "ghcr.io/${REPO}:${VERSION}"
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
       - name: Sign image and per-arch manifests (keyless via OIDC)
         env:

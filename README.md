@@ -581,6 +581,11 @@ slsa-verifier verify-artifact \
   fleeting-plugin-openstack-linux-amd64
 ```
 
+Releases after v0.35.0 also carry `checksums.txt` (SHA-256 of every binary,
+provenance file and SBOM) and one SPDX SBOM per binary (`*.spdx.json`). The
+checksums catch a damaged download; only the provenance check above proves
+where the binary was built.
+
 ### Verify the OCI image
 
 ```bash
@@ -589,6 +594,10 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   ghcr.io/ezintz/fleeting-plugin-openstack:0.35.0
 ```
+
+Up to and including 0.35.0 only the exact `X.Y.Z` tags are signed. From the
+release after it, the moving tags (`latest`, `X`, `X.Y`) point at the same
+signed image.
 
 Pin to an immutable digest in production (`...@sha256:...`) instead of a
 mutable tag.

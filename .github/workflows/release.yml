@@ -21,6 +21,24 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
+  # Everything that publishes sits behind these three, which run the same
+  # workflows as every push but against the released commit: the state of the
+  # branch says nothing about a tag cut from somewhere else.
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  lint:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint.yml
+
+  vulncheck:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/vulncheck.yml
+
   # SLSA3 Go builder: compiles one binary per arch in a hardened runner
   # and uploads the binary + signed in-toto provenance attestation to the
   # GitHub release. Consumers verify with `slsa-verifier`.
@@ -31,7 +49,7 @@ jobs:
   # a semver builder ID. Pinned by SHA the build still runs, and nothing
   # downstream can verify what it produced.
   build:
-    needs: setup
+    needs: [setup, test, lint, vulncheck]
     permissions:
       id-token: write   # OIDC token for Sigstore keyless signing
       contents: write   # Upload binary + provenance to the release
@@ -47,6 +65,38 @@ jobs:
       upload-assets: true
       upload-tag-name: ${{ github.event.release.tag_name }}
       evaluated-envs: "VERSION:${{ needs.setup.outputs.version }},COMMIT:${{ github.sha }}"
+
+  # Checksums and SBOMs are derived from the binaries on the release rather
+  # than from a rebuild, so they describe exactly what users download.
+  evidence:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # Upload checksums and SBOMs to the release
+    steps:
+      - id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Generate and upload checksums and SBOMs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          cd assets
+          for arch in amd64 arm64; do
+            bin="fleeting-plugin-openstack-linux-${arch}"
+            gh release download "$TAG" --repo "$REPO" \
+              --pattern "$bin" --pattern "${bin}.intoto.jsonl"
+            "$SYFT" scan "file:${bin}" --source-name "$bin" --source-version "$TAG" \
+              --output "spdx-json=${bin}.spdx.json"
+          done
+          sha256sum fleeting-plugin-openstack-linux-* > checksums.txt
+          # --clobber lets a failed run be re-run.
+          gh release upload "$TAG" --repo "$REPO" --clobber checksums.txt ./*.spdx.json
 
   # Assemble a multi-arch OCI image from the SLSA-built binaries and sign
   # it with cosign (keyless via the GitHub OIDC token). The signature is

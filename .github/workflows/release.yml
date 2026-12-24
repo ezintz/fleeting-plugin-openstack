@@ -120,12 +120,19 @@ jobs:
       # manifests, new index digest), so it MUST run before cosign signs
       # the image — otherwise the tag would end up pointing at an
       # unsigned manifest.
+      #
+      # It replaces only the exact version tag. `fleeting-artifact release`
+      # has by now also pointed the moving tags (`latest`, `X`, `X.Y`) at
+      # the index it pushed, and they stay there until they are re-pointed
+      # after signing.
       - name: Annotate OCI image manifest index
+        id: annotate
         env:
           VERSION: ${{ needs.setup.outputs.version }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           docker buildx imagetools create \
             -t "ghcr.io/${REPO}:${VERSION}" \
             --annotation "index:org.opencontainers.image.title=fleeting-plugin-openstack" \
@@ -137,6 +144,9 @@ jobs:
             --annotation "index:org.opencontainers.image.revision=${SHA}" \
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
             "ghcr.io/${REPO}:${VERSION}"
+          digest=$(docker buildx imagetools inspect "ghcr.io/${REPO}:${VERSION}" --format '{{.Manifest.Digest}}')
+          [[ "$digest" == sha256:* ]]
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
       # Held on cosign 2.x, not the installer's 3.x default: 3.x stores
       # signatures in the Sigstore bundle format, which `cosign verify` up to
@@ -149,6 +159,32 @@ jobs:
 
       - name: Sign image and per-arch manifests (keyless via OIDC)
         env:
+          DIGEST: ${{ steps.annotate.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: cosign sign --yes --recursive "ghcr.io/${REPO}@${DIGEST}"
+
+      # The tool that chose the moving tags re-points them, so the choice is
+      # not re-implemented here: a patch release for an older minor must not
+      # take `latest`, and only fleeting-artifact's version ordering knows
+      # which tags this release owns.
+      - name: Point the moving tags at the signed index
+        env:
           VERSION: ${{ needs.setup.outputs.version }}
           REPO: ${{ github.repository }}
-        run: cosign sign --yes --recursive "ghcr.io/${REPO}:${VERSION}"
+        run: fleeting-artifact update-aliases "ghcr.io/${REPO}:${VERSION}"
+
+      # `-dryrun` exits non-zero if any moving tag this release owns still
+      # differs from the version tag.
+      - name: Check that every tag resolves to the signed index
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          REPO: ${{ github.repository }}
+          DIGEST: ${{ steps.annotate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$(docker buildx imagetools inspect "ghcr.io/${REPO}:${VERSION}" --format '{{.Manifest.Digest}}')" == "$DIGEST" ]]
+          fleeting-artifact update-aliases -dryrun "ghcr.io/${REPO}:${VERSION}"
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "ghcr.io/${REPO}:${VERSION}" > /dev/null

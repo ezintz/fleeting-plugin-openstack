@@ -59,9 +59,9 @@ jobs:
       packages: write   # Push to GHCR
       id-token: write   # OIDC token for cosign keyless signing
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -80,7 +80,7 @@ jobs:
             chmod +x "dist/linux/${arch}/plugin"
           done
 
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -138,7 +138,14 @@ jobs:
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
             "ghcr.io/${REPO}:${VERSION}"
 
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      # Held on cosign 2.x, not the installer's 3.x default: 3.x stores
+      # signatures in the Sigstore bundle format, which `cosign verify` up to
+      # at least 2.6.0 reports as "no signatures found". Signatures written
+      # by 2.x verify with 2.x and 3.x alike. Dependabot does not see this
+      # version; bump it by hand within 2.x for security fixes.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v2.6.6
 
       - name: Sign image and per-arch manifests (keyless via OIDC)
         env:

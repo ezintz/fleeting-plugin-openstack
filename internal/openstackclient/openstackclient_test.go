@@ -174,16 +174,16 @@ func TestHTTPOpts_MicroversionPrecedence(t *testing.T) {
 
 // --- port ownership tags ---
 
-// servePortCreate answers a port create with a fixed ID, so the tagging call
-// that follows has something to address.
-func servePortCreate(t *testing.T, portID string) {
+// servePortCreate answers a port create with the fixed ID "port-1", so the
+// tagging call that follows has something to address.
+func servePortCreate(t *testing.T) {
 	t.Helper()
 
 	testhelper.Mux.HandleFunc("/ports", func(w http.ResponseWriter, r *http.Request) {
 		testhelper.TestMethod(t, r, "POST")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_, _ = fmt.Fprintf(w, `{"port": {"id": %q, "name": "vm-1"}}`, portID)
+		_, _ = fmt.Fprint(w, `{"port": {"id": "port-1", "name": "vm-1"}}`)
 	})
 }
 
@@ -191,7 +191,7 @@ func TestCreatePort_TagsTheNewPort(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	var tagged []string
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, r *http.Request) {
@@ -337,7 +337,7 @@ func TestCreatePort_RemovesThePortWhenTaggingFails(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -365,7 +365,7 @@ func TestCreatePort_ReportsATagWriteThePolicyForbids(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -395,7 +395,7 @@ func TestCreatePort_SaysSoWhenTheUntaggedPortCouldNotBeRemoved(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -420,7 +420,7 @@ func TestCreatePort_APortAlreadyGoneCountsAsRemoved(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -443,7 +443,7 @@ func TestCreatePort_ADifferentTagFailureIsNotAPolicyDenial(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -470,7 +470,7 @@ func TestCreatePort_RemovesThePortWhenTheCallerContextIsCancelled(t *testing.T) 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		// The create is done and the port exists; the caller gives up
@@ -501,7 +501,7 @@ func TestCreatePort_ReportsThePortItCouldNeitherTagNorRemove(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -524,7 +524,7 @@ func TestCreatePort_SkipsTaggingWhenThereAreNoTags(t *testing.T) {
 	testhelper.SetupHTTP()
 	defer testhelper.TeardownHTTP()
 
-	servePortCreate(t, "port-1")
+	servePortCreate(t)
 	testhelper.Mux.HandleFunc("/ports/port-1/tags", func(_ http.ResponseWriter, _ *http.Request) {
 		t.Error("tagging must not be attempted when no tags were asked for")
 	})

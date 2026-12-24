@@ -21,6 +21,24 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
+  # Everything that publishes sits behind these three, which run the same
+  # workflows as every push but against the released commit: the state of the
+  # branch says nothing about a tag cut from somewhere else.
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  lint:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint.yml
+
+  vulncheck:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/vulncheck.yml
+
   # SLSA3 Go builder: compiles one binary per arch in a hardened runner
   # and uploads the binary + signed in-toto provenance attestation to the
   # GitHub release. Consumers verify with `slsa-verifier`.
@@ -31,7 +49,7 @@ jobs:
   # a semver builder ID. Pinned by SHA the build still runs, and nothing
   # downstream can verify what it produced.
   build:
-    needs: setup
+    needs: [setup, test, lint, vulncheck]
     permissions:
       id-token: write   # OIDC token for Sigstore keyless signing
       contents: write   # Upload binary + provenance to the release
@@ -48,6 +66,38 @@ jobs:
       upload-tag-name: ${{ github.event.release.tag_name }}
       evaluated-envs: "VERSION:${{ needs.setup.outputs.version }},COMMIT:${{ github.sha }}"
 
+  # Checksums and SBOMs are derived from the binaries on the release rather
+  # than from a rebuild, so they describe exactly what users download.
+  evidence:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # Upload checksums and SBOMs to the release
+    steps:
+      - id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Generate and upload checksums and SBOMs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          cd assets
+          for arch in amd64 arm64; do
+            bin="fleeting-plugin-openstack-linux-${arch}"
+            gh release download "$TAG" --repo "$REPO" \
+              --pattern "$bin" --pattern "${bin}.intoto.jsonl"
+            "$SYFT" scan "file:${bin}" --source-name "$bin" --source-version "$TAG" \
+              --output "spdx-json=${bin}.spdx.json"
+          done
+          sha256sum fleeting-plugin-openstack-linux-* > checksums.txt
+          # --clobber lets a failed run be re-run.
+          gh release upload "$TAG" --repo "$REPO" --clobber checksums.txt ./*.spdx.json
+
   # Assemble a multi-arch OCI image from the SLSA-built binaries and sign
   # it with cosign (keyless via the GitHub OIDC token). The signature is
   # recorded in the public Rekor transparency log.
@@ -59,9 +109,9 @@ jobs:
       packages: write   # Push to GHCR
       id-token: write   # OIDC token for cosign keyless signing
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -80,7 +130,7 @@ jobs:
             chmod +x "dist/linux/${arch}/plugin"
           done
 
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -120,12 +170,19 @@ jobs:
       # manifests, new index digest), so it MUST run before cosign signs
       # the image — otherwise the tag would end up pointing at an
       # unsigned manifest.
+      #
+      # It replaces only the exact version tag. `fleeting-artifact release`
+      # has by now also pointed the moving tags (`latest`, `X`, `X.Y`) at
+      # the index it pushed, and they stay there until they are re-pointed
+      # after signing.
       - name: Annotate OCI image manifest index
+        id: annotate
         env:
           VERSION: ${{ needs.setup.outputs.version }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           docker buildx imagetools create \
             -t "ghcr.io/${REPO}:${VERSION}" \
             --annotation "index:org.opencontainers.image.title=fleeting-plugin-openstack" \
@@ -137,11 +194,47 @@ jobs:
             --annotation "index:org.opencontainers.image.revision=${SHA}" \
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
             "ghcr.io/${REPO}:${VERSION}"
+          digest=$(docker buildx imagetools inspect "ghcr.io/${REPO}:${VERSION}" --format '{{.Manifest.Digest}}')
+          [[ "$digest" == sha256:* ]]
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      # Held on cosign 2.x, not the installer's 3.x default: 3.x stores
+      # signatures in the Sigstore bundle format, which `cosign verify` up to
+      # at least 2.6.0 reports as "no signatures found". Signatures written
+      # by 2.x verify with 2.x and 3.x alike. Dependabot does not see this
+      # version; bump it by hand within 2.x for security fixes.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v2.6.6
 
       - name: Sign image and per-arch manifests (keyless via OIDC)
         env:
+          DIGEST: ${{ steps.annotate.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: cosign sign --yes --recursive "ghcr.io/${REPO}@${DIGEST}"
+
+      # The tool that chose the moving tags re-points them, so the choice is
+      # not re-implemented here: a patch release for an older minor must not
+      # take `latest`, and only fleeting-artifact's version ordering knows
+      # which tags this release owns.
+      - name: Point the moving tags at the signed index
+        env:
           VERSION: ${{ needs.setup.outputs.version }}
           REPO: ${{ github.repository }}
-        run: cosign sign --yes --recursive "ghcr.io/${REPO}:${VERSION}"
+        run: fleeting-artifact update-aliases "ghcr.io/${REPO}:${VERSION}"
+
+      # `-dryrun` exits non-zero if any moving tag this release owns still
+      # differs from the version tag.
+      - name: Check that every tag resolves to the signed index
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          REPO: ${{ github.repository }}
+          DIGEST: ${{ steps.annotate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$(docker buildx imagetools inspect "ghcr.io/${REPO}:${VERSION}" --format '{{.Manifest.Digest}}')" == "$DIGEST" ]]
+          fleeting-artifact update-aliases -dryrun "ghcr.io/${REPO}:${VERSION}"
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "ghcr.io/${REPO}:${VERSION}" > /dev/null

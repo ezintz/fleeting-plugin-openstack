@@ -3,9 +3,14 @@ updates:
 - package-ecosystem: gomod
   directory: "/"
   schedule:
-    interval: daily
-  open-pull-requests-limit: 10
-- package-ecosystem: "github-actions"
+    interval: weekly
+  groups:
+    go-modules:
+      patterns: ["*"]
+- package-ecosystem: github-actions
   directory: "/"
   schedule:
-    interval: "weekly"
+    interval: weekly
+  groups:
+    github-actions:
+      patterns: ["*"]

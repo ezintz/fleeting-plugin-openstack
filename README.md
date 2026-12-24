@@ -489,7 +489,7 @@ max_instances = 16
 # NOTE: If you manually download plugin and place it into your PATH:
 # plugin = "fleeting-plugin-openstack"
 # Or just run `gitlab-runner fleeting install` and it'll download OCI image automatically.
-plugin = "ghcr.io/ezintz/fleeting-plugin-openstack:0.34.0"
+plugin = "ghcr.io/ezintz/fleeting-plugin-openstack:0.35.0"
 
 [runners.autoscaler.plugin_config]
 cloud = "runner"
@@ -571,13 +571,13 @@ signatures are recorded in the public [Rekor][rekor] transparency log.
 
 ```bash
 # Download the binary and its provenance from the release
-gh release download v0.34.0 --repo ezintz/fleeting-plugin-openstack \
+gh release download v0.35.0 --repo ezintz/fleeting-plugin-openstack \
   --pattern 'fleeting-plugin-openstack-linux-amd64*'
 
 slsa-verifier verify-artifact \
   --provenance-path fleeting-plugin-openstack-linux-amd64.intoto.jsonl \
   --source-uri github.com/ezintz/fleeting-plugin-openstack \
-  --source-tag v0.34.0 \
+  --source-tag v0.35.0 \
   fleeting-plugin-openstack-linux-amd64
 ```
 
@@ -587,7 +587,7 @@ slsa-verifier verify-artifact \
 cosign verify \
   --certificate-identity-regexp 'https://github.com/ezintz/fleeting-plugin-openstack/.github/workflows/release.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/ezintz/fleeting-plugin-openstack:0.34.0
+  ghcr.io/ezintz/fleeting-plugin-openstack:0.35.0
 ```
 
 Pin to an immutable digest in production (`...@sha256:...`) instead of a

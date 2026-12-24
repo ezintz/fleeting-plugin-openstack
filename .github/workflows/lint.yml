@@ -24,4 +24,4 @@ jobs:
         # Pin the minor version so CI and local runs agree on which checks
         # exist; the action still resolves the newest patch release itself.
         # Linter and formatter selection lives in .golangci.yml.
-        version: v2.12
+        version: v2.16

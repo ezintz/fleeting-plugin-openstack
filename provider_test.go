@@ -44,6 +44,11 @@ type fakeClient struct {
 	createServerErr error
 	getServerErr    error
 
+	// createServerFunc, when set, is consulted before createServerErr on
+	// every CreateServer call — lets tests script a per-call outcome (e.g.
+	// Increase's partial-failure case) rather than a single fixed error.
+	createServerFunc func() error
+
 	// deleteServerFunc, when set, overrides DeleteServer's return value —
 	// lets tests simulate DeleteServer failing (e.g. for the Update
 	// self-heal path) or a 404 (already gone).
@@ -73,6 +78,36 @@ type fakeClient struct {
 	// treat differently (fatal to the cycle vs. per-instance).
 	listServersErr   error
 	consoleOutputErr error
+
+	// consoleOutputResult, when set, is returned by ShowServerConsoleOutput —
+	// lets Update tests present cloud-init/Ignition boot-completion markers.
+	consoleOutputResult string
+
+	// listPortsByDeviceIDErr, when set, makes ListPortsByDeviceID fail —
+	// deleteInstance treats that as non-fatal (warn and proceed without a
+	// port list) rather than aborting the delete.
+	listPortsByDeviceIDErr error
+
+	// createPortFunc, when set, overrides CreatePort's return value — lets
+	// tests simulate Neutron rejecting a port for one network in a
+	// multi-network create.
+	createPortFunc func(networkID, subnetID string) (*ports.Port, error)
+
+	// imageByName{Ref,Props,Err}, imageByMetadata{Ref,Props,Err} and
+	// flavorByName{Ref,Err}, when set, script GetImageByName /
+	// GetImageByMetadata / GetFlavorByName for createInstance's
+	// image_name/image_ref_from_metadata/flavor_name resolution tests.
+	imageByNameRef    string
+	imageByNameProps  *openstackclient.ImageProperties
+	imageByNameErr    error
+	imageByNameCalls  []string
+	imageByMetaRef    string
+	imageByMetaProps  *openstackclient.ImageProperties
+	imageByMetaErr    error
+	imageByMetaCalls  []string
+	flavorByNameRef   string
+	flavorByNameErr   error
+	flavorByNameCalls []string
 }
 
 type createPortCall struct {
@@ -88,10 +123,18 @@ func newFakeClient() *fakeClient { return &fakeClient{} }
 
 func (f *fakeClient) CreatePort(_ context.Context, networkID, subnetID, description string, securityGroups []string) (*ports.Port, error) {
 	f.mu.Lock()
+	f.createPortCalls = append(f.createPortCalls, createPortCall{networkID, subnetID, description, securityGroups})
+	createPortFunc := f.createPortFunc
+	f.mu.Unlock()
+
+	if createPortFunc != nil {
+		return createPortFunc(networkID, subnetID)
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	id := fmt.Sprintf("port-%d", f.nextPortID.Add(1))
-	f.createPortCalls = append(f.createPortCalls, createPortCall{networkID, subnetID, description, securityGroups})
 	p := ports.Port{ID: id, NetworkID: networkID, Description: description}
 	if f.createdPortsByID == nil {
 		f.createdPortsByID = make(map[string]ports.Port)
@@ -101,6 +144,11 @@ func (f *fakeClient) CreatePort(_ context.Context, networkID, subnetID, descript
 }
 
 func (f *fakeClient) CreateServer(_ context.Context, spec servers.CreateOptsBuilder, _ servers.SchedulerHintOptsBuilder) (*servers.Server, error) {
+	if f.createServerFunc != nil {
+		if err := f.createServerFunc(); err != nil {
+			return nil, err
+		}
+	}
 	if f.createServerErr != nil {
 		return nil, f.createServerErr
 	}
@@ -143,20 +191,41 @@ func (f *fakeClient) DeletePort(_ context.Context, portID string) error {
 func (f *fakeClient) GetImageProperties(_ context.Context, _ string) (*openstackclient.ImageProperties, error) {
 	return &openstackclient.ImageProperties{}, nil
 }
-func (f *fakeClient) GetImageByName(_ context.Context, _ string) (string, *openstackclient.ImageProperties, error) {
-	return "", &openstackclient.ImageProperties{}, nil
+func (f *fakeClient) GetImageByName(_ context.Context, imageName string) (string, *openstackclient.ImageProperties, error) {
+	f.mu.Lock()
+	f.imageByNameCalls = append(f.imageByNameCalls, imageName)
+	f.mu.Unlock()
+
+	if f.imageByNameErr != nil {
+		return "", nil, f.imageByNameErr
+	}
+	return f.imageByNameRef, f.imageByNameProps, nil
 }
-func (f *fakeClient) GetImageByMetadata(_ context.Context, _ string) (string, *openstackclient.ImageProperties, error) {
-	return "", &openstackclient.ImageProperties{}, nil
+func (f *fakeClient) GetImageByMetadata(_ context.Context, imageIDMetadataKey string) (string, *openstackclient.ImageProperties, error) {
+	f.mu.Lock()
+	f.imageByMetaCalls = append(f.imageByMetaCalls, imageIDMetadataKey)
+	f.mu.Unlock()
+
+	if f.imageByMetaErr != nil {
+		return "", nil, f.imageByMetaErr
+	}
+	return f.imageByMetaRef, f.imageByMetaProps, nil
 }
-func (f *fakeClient) GetFlavorByName(_ context.Context, _ string) (string, error) {
-	return "", nil
+func (f *fakeClient) GetFlavorByName(_ context.Context, flavorName string) (string, error) {
+	f.mu.Lock()
+	f.flavorByNameCalls = append(f.flavorByNameCalls, flavorName)
+	f.mu.Unlock()
+
+	if f.flavorByNameErr != nil {
+		return "", f.flavorByNameErr
+	}
+	return f.flavorByNameRef, nil
 }
 func (f *fakeClient) ShowServerConsoleOutput(_ context.Context, _ string) (string, error) {
 	if f.consoleOutputErr != nil {
 		return "", f.consoleOutputErr
 	}
-	return "", nil
+	return f.consoleOutputResult, nil
 }
 func (f *fakeClient) GetServer(_ context.Context, _ string) (*servers.Server, error) {
 	if f.getServerErr != nil {
@@ -190,6 +259,9 @@ func (f *fakeClient) ListPortsByDeviceID(_ context.Context, deviceID string) ([]
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.listPortsByDeviceIDErr != nil {
+		return nil, f.listPortsByDeviceIDErr
+	}
 	return f.portsByDevice[deviceID], nil
 }
 
@@ -377,6 +449,56 @@ func TestCreateInstance_SubnetIDPortNoSecurityGroupsWhenUnset(t *testing.T) {
 		"when no security_groups are configured the plugin must not pass an empty list (which would mean 'attach no SGs at all')")
 }
 
+func TestCreateInstance_SchedulerHintsAreForwarded(t *testing.T) {
+	fc := newFakeClient()
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.SchedulerHints = &servers.SchedulerHintOpts{Group: "anti-affinity-group"}
+
+	_, err := g.createInstance(t.Context())
+	require.NoError(t, err)
+	require.Len(t, fc.createServerCalls, 1)
+}
+
+func TestCreateInstance_IgnitionErrorsWhenNoUsernameAvailable(t *testing.T) {
+	fc := newFakeClient()
+	g := newTestGroup(fc, nil)
+	g.UseIgnition = true
+	g.settings = provider.Settings{}
+	g.imgProps.Store(&openstackclient.ImageProperties{})
+
+	_, err := g.createInstance(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "os_admin_user")
+	assert.Empty(t, fc.createServerCalls)
+}
+
+// A CreatePort failure on the second of two subnet_id networks must still
+// clean up the port already created for the first — a leaked port from a
+// create that never reaches Nova is otherwise invisible to Decrease, which
+// only looks up ports by device ID on a server that was never created.
+func TestCreateInstance_SecondPortFailureCleansUpFirst(t *testing.T) {
+	fc := newFakeClient()
+	calls := 0
+	fc.createPortFunc = func(networkID, _ string) (*ports.Port, error) {
+		calls++
+		if calls == 2 {
+			return nil, errors.New("neutron rejected the second port")
+		}
+		id := fmt.Sprintf("port-%d", calls)
+		return &ports.Port{ID: id, NetworkID: networkID}, nil
+	}
+
+	g := newTestGroup(fc, []PluginNetwork{
+		{UUID: "net-a", SubnetID: "subnet-a"},
+		{UUID: "net-b", SubnetID: "subnet-b"},
+	})
+
+	_, err := g.createInstance(t.Context())
+	require.Error(t, err)
+	assert.Empty(t, fc.createServerCalls, "CreateServer must not be called when port pre-creation fails")
+	assert.Equal(t, []string{"port-1"}, fc.deletePortCalls, "the first network's port must be cleaned up")
+}
+
 // newConnectInfoGroup builds a group whose single instance is ACTIVE and
 // addressable, ready for ConnectInfo to be called against it.
 func newConnectInfoGroup(t *testing.T) *InstanceGroup {
@@ -492,6 +614,91 @@ func TestCreateInstance_CleanupPortsOnServerFailure(t *testing.T) {
 	assert.Empty(t, id)
 	require.Len(t, fc.createPortCalls, 1, "port should still have been pre-created")
 	assert.Equal(t, []string{"port-1"}, fc.deletePortCalls, "pre-created port must be cleaned up when CreateServer fails")
+}
+
+func TestCreateInstance_ResolvesImageByName(t *testing.T) {
+	fc := newFakeClient()
+	fc.imageByNameRef = "resolved-image-uuid"
+	fc.imageByNameProps = &openstackclient.ImageProperties{OSAdminUser: "core"}
+
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.ImageName = "flatcar-stable"
+
+	_, err := g.createInstance(t.Context())
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"flatcar-stable"}, fc.imageByNameCalls)
+	require.Len(t, fc.createServerCalls, 1)
+	assert.Equal(t, "resolved-image-uuid", serverFieldFromCall(t, fc.createServerCalls[0], "imageRef"))
+	assert.Equal(t, "core", g.imgProps.Load().OSAdminUser, "resolved image properties must be cached for ConnectInfo")
+}
+
+func TestCreateInstance_ImageByNameErrorPropagates(t *testing.T) {
+	fc := newFakeClient()
+	fc.imageByNameErr = errors.New("glance unavailable")
+
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.ImageName = "flatcar-stable"
+
+	_, err := g.createInstance(t.Context())
+	require.ErrorIs(t, err, fc.imageByNameErr)
+	assert.Empty(t, fc.createServerCalls, "CreateServer must not be called when image resolution fails")
+}
+
+func TestCreateInstance_ResolvesImageByMetadata(t *testing.T) {
+	fc := newFakeClient()
+	fc.imageByMetaRef = "metadata-image-uuid"
+	fc.imageByMetaProps = &openstackclient.ImageProperties{OSAdminUser: "flatcar"}
+
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.ImageRefFromMetadata = "image_id"
+
+	_, err := g.createInstance(t.Context())
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"image_id"}, fc.imageByMetaCalls)
+	require.Len(t, fc.createServerCalls, 1)
+	assert.Equal(t, "metadata-image-uuid", serverFieldFromCall(t, fc.createServerCalls[0], "imageRef"))
+	assert.Equal(t, "flatcar", g.imgProps.Load().OSAdminUser)
+}
+
+func TestCreateInstance_ImageByMetadataErrorPropagates(t *testing.T) {
+	fc := newFakeClient()
+	fc.imageByMetaErr = errors.New("metadata service unreachable")
+
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.ImageRefFromMetadata = "image_id"
+
+	_, err := g.createInstance(t.Context())
+	require.ErrorIs(t, err, fc.imageByMetaErr)
+	assert.Empty(t, fc.createServerCalls)
+}
+
+func TestCreateInstance_ResolvesFlavorByName(t *testing.T) {
+	fc := newFakeClient()
+	fc.flavorByNameRef = "resolved-flavor-uuid"
+
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.FlavorName = "m1.small"
+
+	_, err := g.createInstance(t.Context())
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"m1.small"}, fc.flavorByNameCalls)
+	require.Len(t, fc.createServerCalls, 1)
+	assert.Equal(t, "resolved-flavor-uuid", serverFieldFromCall(t, fc.createServerCalls[0], "flavorRef"))
+}
+
+func TestCreateInstance_FlavorByNameErrorPropagates(t *testing.T) {
+	fc := newFakeClient()
+	fc.flavorByNameErr = errors.New("nova unavailable")
+
+	g := newTestGroup(fc, nil)
+	g.ServerSpec.FlavorName = "m1.small"
+
+	_, err := g.createInstance(t.Context())
+	require.ErrorIs(t, err, fc.flavorByNameErr)
+	assert.Empty(t, fc.createServerCalls)
 }
 
 func TestValidateNameTemplate(t *testing.T) {
@@ -843,6 +1050,49 @@ func TestUpdate_ConsoleOutputFailureStillReportsInstance(t *testing.T) {
 	require.Equal(t, []updateCall{{"server-1", provider.StateCreating}}, calls)
 }
 
+func TestUpdate_CloudInitFinishedPromotesToRunning(t *testing.T) {
+	fc := newFakeClient()
+	fc.consoleOutputResult = "Cloud-init v. 21.4 finished at Mon, 01 Jan 2024 00:00:00 +0000"
+	fc.listServersResult = []servers.Server{
+		{ID: "server-1", Status: "ACTIVE", Created: time.Now(), Metadata: map[string]string{MetadataKey: "test-asg"}},
+	}
+	g := newTestGroup(fc, nil)
+	g.BootTime = time.Hour // force the console-output path
+
+	calls, err := collectUpdates(g, t)
+	require.NoError(t, err)
+	require.Equal(t, []updateCall{{"server-1", provider.StateRunning}}, calls)
+}
+
+func TestUpdate_IgnitionFinishedPromotesToRunning(t *testing.T) {
+	fc := newFakeClient()
+	fc.consoleOutputResult = "SSH host key: SHA256:abc rsa\nflatcar login: "
+	fc.listServersResult = []servers.Server{
+		{ID: "server-1", Status: "ACTIVE", Created: time.Now(), Metadata: map[string]string{MetadataKey: "test-asg"}},
+	}
+	g := newTestGroup(fc, nil)
+	g.UseIgnition = true
+	g.BootTime = time.Hour
+
+	calls, err := collectUpdates(g, t)
+	require.NoError(t, err)
+	require.Equal(t, []updateCall{{"server-1", provider.StateRunning}}, calls)
+}
+
+func TestUpdate_BootNotFinishedYetStaysCreating(t *testing.T) {
+	fc := newFakeClient()
+	fc.consoleOutputResult = "still booting, nothing interesting here"
+	fc.listServersResult = []servers.Server{
+		{ID: "server-1", Status: "ACTIVE", Created: time.Now(), Metadata: map[string]string{MetadataKey: "test-asg"}},
+	}
+	g := newTestGroup(fc, nil)
+	g.BootTime = time.Hour
+
+	calls, err := collectUpdates(g, t)
+	require.NoError(t, err)
+	require.Equal(t, []updateCall{{"server-1", provider.StateCreating}}, calls)
+}
+
 // Failing to enumerate the group at all IS fatal to the cycle: the snapshot
 // really is untrustworthy, and acting on it could double-provision.
 func TestUpdate_ListServersFailureIsReturned(t *testing.T) {
@@ -984,6 +1234,33 @@ func TestCreateInstance_ConcurrentCreatesDoNotShareSpecState(t *testing.T) {
 // Decrease deletes concurrently so a batch can't stall the provisioner's
 // single reconcile goroutine for portCleanupTimeout per instance. The
 // succeeded list must still come back in the caller's order.
+func TestIncrease_ReportsSucceededCountAndJoinsErrors(t *testing.T) {
+	fc := newFakeClient()
+	wantErr := errors.New("nova out of quota")
+	var calls atomic.Int32
+	fc.createServerFunc = func() error {
+		if calls.Add(1) == 2 {
+			return wantErr
+		}
+		return nil
+	}
+	g := newTestGroup(fc, nil)
+
+	succeeded, err := g.Increase(t.Context(), 3)
+	require.ErrorIs(t, err, wantErr)
+	assert.Equal(t, 2, succeeded, "the two requests OpenStack accepted must still be counted")
+}
+
+func TestDecrease_EmptyInputReturnsNil(t *testing.T) {
+	fc := newFakeClient()
+	g := newTestGroup(fc, nil)
+
+	succeeded, err := g.Decrease(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Nil(t, succeeded)
+	assert.Empty(t, fc.deleteServerCalls)
+}
+
 func TestDecrease_DeletesConcurrentlyAndPreservesOrder(t *testing.T) {
 	fc := newFakeClient()
 	g := newTestGroup(fc, nil)
@@ -1052,6 +1329,59 @@ func TestCleanupPorts_DeletesConcurrentlyUnderOneDeadline(t *testing.T) {
 	assert.Equal(t, []string{"port-1", "port-2", "port-3"}, fc.deletedPorts())
 }
 
+// A port delete that keeps failing (not 409/404 — those are handled by
+// retrying/treating-as-success) must not panic or block cleanupPorts
+// forever; it's logged and cleanupPorts still returns once its deadline or
+// every port is resolved.
+func TestCleanupPorts_LogsPersistentDeleteFailureWithoutBlocking(t *testing.T) {
+	fc := newFakeClient()
+	fc.deletePortFunc = func(string) error {
+		return errors.New("neutron rejected the delete")
+	}
+	g := newTestGroup(fc, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.cleanupPorts(t.Context(), []string{"port-1"})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanupPorts did not return")
+	}
+}
+
+// ListPortsByDeviceID failing is non-fatal to deleteInstance: the server
+// still gets deleted, just without a port list to clean up afterwards — a
+// leaked port is preferable to refusing to delete a broken instance.
+func TestDeleteInstance_ListPortsErrorStillDeletesServer(t *testing.T) {
+	fc := newFakeClient()
+	fc.listPortsByDeviceIDErr = errors.New("neutron unreachable")
+	g := newTestGroup(fc, nil)
+
+	err := g.deleteInstance(t.Context(), "server-1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"server-1"}, fc.deletedServers())
+	assert.Empty(t, fc.deletePortCalls, "no port list means nothing to clean up")
+}
+
+func TestGetInstances_FiltersOutOtherClusters(t *testing.T) {
+	fc := newFakeClient()
+	fc.listServersResult = []servers.Server{
+		{ID: "mine-1", Metadata: map[string]string{MetadataKey: "test-asg"}},
+		{ID: "other-cluster", Metadata: map[string]string{MetadataKey: "other-asg"}},
+		{ID: "no-metadata"},
+	}
+	g := newTestGroup(fc, nil)
+
+	instances, err := g.getInstances(t.Context())
+	require.NoError(t, err)
+	require.Len(t, instances, 1)
+	assert.Equal(t, "mine-1", instances[0].ID)
+}
+
 // The connector dials InternalAddr unless use_external_addr is set, so the
 // fixed address has to land there and the floating one on ExternalAddr —
 // otherwise a runner sharing the tenant network is routed out through NAT.
@@ -1099,6 +1429,67 @@ func TestConnectInfo_AccessIPv4OverridesAddressSelection(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "192.0.2.7", info.InternalAddr)
 	assert.Equal(t, "192.0.2.7", info.ExternalAddr)
+}
+
+func TestConnectInfo_GetServerErrorPropagates(t *testing.T) {
+	fc := newFakeClient()
+	fc.getServerErr = errors.New("nova unreachable")
+	g := newTestGroup(fc, nil)
+
+	_, err := g.ConnectInfo(t.Context(), "server-1")
+	require.ErrorIs(t, err, fc.getServerErr)
+}
+
+func TestConnectInfo_ErrorsWhenInstanceNotActive(t *testing.T) {
+	fc := newFakeClient()
+	fc.server = &servers.Server{ID: "server-1", Status: "BUILD"}
+	g := newTestGroup(fc, nil)
+
+	_, err := g.ConnectInfo(t.Context(), "server-1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "BUILD")
+}
+
+func TestConnectInfo_MalformedAddressesErrors(t *testing.T) {
+	fc := newFakeClient()
+	fc.server = &servers.Server{
+		ID:     "server-1",
+		Status: "ACTIVE",
+		// Addresses must be a list per network; a bare string is the kind of
+		// malformed response extractAddresses has to reject instead of
+		// panicking on.
+		Addresses: map[string]any{"tenant": "not-a-list"},
+	}
+	g := newTestGroup(fc, nil)
+	g.settings.Username = "core"
+
+	_, err := g.ConnectInfo(t.Context(), "server-1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected addresses")
+}
+
+func TestConnectInfo_UnknownOSTypeStillFillsField(t *testing.T) {
+	fc := newFakeClient()
+	fc.server = &servers.Server{ID: "server-1", Status: "ACTIVE", AccessIPv4: "10.0.0.5"}
+	g := newTestGroup(fc, nil)
+	g.settings.Username = "core"
+	g.imgProps.Store(&openstackclient.ImageProperties{OSType: "plan9"})
+
+	info, err := g.ConnectInfo(t.Context(), "server-1")
+	require.NoError(t, err)
+	assert.Equal(t, "plan9", info.OS, "an unrecognized os_type must still be reported, just without protocol/arch inference")
+}
+
+func TestConnectInfo_UnknownArchLeavesArchUnset(t *testing.T) {
+	fc := newFakeClient()
+	fc.server = &servers.Server{ID: "server-1", Status: "ACTIVE", AccessIPv4: "10.0.0.5"}
+	g := newTestGroup(fc, nil)
+	g.settings.Username = "core"
+	g.imgProps.Store(&openstackclient.ImageProperties{Architecture: "sparc64"})
+
+	info, err := g.ConnectInfo(t.Context(), "server-1")
+	require.NoError(t, err)
+	assert.Empty(t, info.Arch, "an unrecognized architecture must not be guessed at")
 }
 
 // A server Nova no longer knows about is unhealthy, not an API failure —

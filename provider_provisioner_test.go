@@ -36,6 +36,15 @@ type tenant struct {
 	// fails: the locked-server / policy-denial case.
 	undeletable string
 	deleteErr   error
+
+	// loseNextCreateResponse makes the next CreateServer build the server
+	// and then report failure, which is what a response dropped between
+	// Nova and the plugin looks like from here.
+	loseNextCreateResponse bool
+
+	// listDelay hides a server from ListServers for this long after it was
+	// created: Nova's listing catching up with a create it has accepted.
+	listDelay time.Duration
 }
 
 func newTenant() *tenant {
@@ -89,6 +98,12 @@ func (c *tenant) CreateServer(_ context.Context, spec servers.CreateOptsBuilder,
 		},
 	}
 
+	if c.loseNextCreateResponse {
+		c.loseNextCreateResponse = false
+
+		return nil, errors.New("timeout awaiting response headers")
+	}
+
 	return &servers.Server{ID: id}, nil
 }
 
@@ -100,6 +115,10 @@ func (c *tenant) ListServers(_ context.Context) ([]servers.Server, error) {
 	for _, s := range c.servers {
 		if s.Status == "BUILD" && time.Since(s.Created) > c.buildTime {
 			s.Status = "ACTIVE"
+		}
+
+		if time.Since(s.Created) < c.listDelay {
+			continue
 		}
 
 		out = append(out, *s)
@@ -155,8 +174,8 @@ func (c *tenant) GetFlavorByName(_ context.Context, _ string) (string, error) {
 	return "flavor-uuid", nil
 }
 
-func (c *tenant) CreatePort(_ context.Context, networkID, _, description string, _ []string) (*ports.Port, error) {
-	return &ports.Port{ID: "port-1", NetworkID: networkID, Description: description}, nil
+func (c *tenant) CreatePort(_ context.Context, networkID, _, name, description string, tags, _ []string) (*ports.Port, error) {
+	return &ports.Port{ID: "port-1", NetworkID: networkID, Name: name, Description: description, Tags: tags}, nil
 }
 
 func (c *tenant) DeletePort(_ context.Context, _ string) error { return nil }
@@ -164,6 +183,28 @@ func (c *tenant) DeletePort(_ context.Context, _ string) error { return nil }
 func (c *tenant) ListPortsByDeviceID(_ context.Context, _ string) ([]ports.Port, error) {
 	return nil, nil
 }
+
+func (c *tenant) ListPortsByTags(_ context.Context, _ []string) ([]ports.Port, error) {
+	return nil, nil
+}
+
+func (c *tenant) ListPortsByDescription(_ context.Context, _ string) ([]ports.Port, error) {
+	return nil, nil
+}
+
+func (c *tenant) ListPortsByName(_ context.Context, _ string) ([]ports.Port, error) {
+	return nil, nil
+}
+
+func (c *tenant) SupportsPortTags(_ context.Context) (bool, error) { return true, nil }
+
+func (c *tenant) EnsureTokenValidFor(_ context.Context, _ time.Duration) error {
+	return nil
+}
+
+func (c *tenant) CanRenewToken() bool { return true }
+
+func (c *tenant) TokenValidFor() (time.Duration, bool) { return time.Hour, true }
 
 func verifyImageProps() *openstackclient.ImageProperties {
 	return &openstackclient.ImageProperties{OSType: "linux", Architecture: "x86_64"}
@@ -214,6 +255,10 @@ func newVerifyGroup(c *tenant) *verifyGroup {
 		tenant: c,
 		InstanceGroup: &InstanceGroup{
 			Name: "prod-verify",
+			// Long enough to outlast the tenant's listing delay,
+			// short enough not to hold a failing test open.
+			createReconcileBudget:   5 * time.Second,
+			createReconcileInterval: 25 * time.Millisecond,
 			ServerSpec: ExtCreateOpts{
 				CreateOpts: servers.CreateOpts{
 					Name:      "runner-%d",
@@ -338,4 +383,40 @@ func TestProvisionerLoop_BuiltBinarySpeaksThePluginProtocol(t *testing.T) {
 	assert.NotContains(t, err.Error(), "connection refused")
 	assert.NotContains(t, err.Error(), "Unimplemented")
 	t.Logf("Init error surfaced over gRPC as expected: %v", err)
+}
+
+// TestProvisionerLoop_ALostCreateResponseDoesNotDoubleProvision drives the
+// case the plugin cannot see from the inside: Nova took the create, built
+// the server, and the answer never came back. Reported as a failure, that
+// costs an instance. fleeting does not retract the request behind a failed
+// create — provision() returns early on added <= 0 and recomputes demand
+// from the same list — so the next cycle asks again, and the server that
+// finally appears is booked as unexpected rather than matched to anything.
+// The group ends up one instance above what was ever requested.
+//
+// The listing lags the create here, which is the whole difficulty: reading
+// it once and giving up finds nothing.
+func TestProvisionerLoop_ALostCreateResponseDoesNotDoubleProvision(t *testing.T) {
+	c := newTenant()
+	c.loseNextCreateResponse = true
+	c.listDelay = 400 * time.Millisecond
+
+	p, err := fleeting.Init(t.Context(), hclog.NewNullLogger(), newVerifyGroup(c), provisionerOpts(3)...)
+	require.NoError(t, err)
+
+	defer p.Shutdown(t.Context())
+
+	p.Request(1)
+
+	require.Eventually(t, func() bool { return p.Capacity().Running == 1 }, 20*time.Second, 50*time.Millisecond,
+		"the instance Nova did build must be adopted, not written off")
+
+	// Long enough for another provision cycle to have fired had the
+	// request still been outstanding.
+	require.Never(t, func() bool { return len(p.Instances()) > 1 }, 2*time.Second, 100*time.Millisecond,
+		"the request was satisfied, so nothing should have asked for a second instance")
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	assert.Len(t, c.servers, 1, "the tenant is paying for exactly the one instance that was asked for")
 }

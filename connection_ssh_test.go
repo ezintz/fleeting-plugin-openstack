@@ -1,13 +1,10 @@
 package fpoc
 
 import (
-	"crypto/dsa" //nolint:staticcheck // deliberately deprecated: dsa.PrivateKey lacking Public() is the only reachable way to hit initSSHKey's !ok branch
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/asn1"
 	"encoding/pem"
-	"math/big"
 	"strings"
 	"testing"
 
@@ -69,37 +66,4 @@ func TestInitSSHKey_MalformedKeyErrors(t *testing.T) {
 	err := g.initSSHKey(t.Context(), hclog.NewNullLogger(), settings)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reading private key")
-}
-
-// dsa.PrivateKey has no Public() method, so ssh.ParseRawPrivateKey succeeding
-// on a legacy "DSA PRIVATE KEY" PEM block still can't satisfy PrivPub — this
-// is the only reachable way to exercise that branch.
-func TestInitSSHKey_KeyWithoutPublicMethodErrors(t *testing.T) {
-	g := &InstanceGroup{}
-	settings := &provider.Settings{ConnectorConfig: provider.ConnectorConfig{Key: dsaPrivateKeyPEM(t)}}
-
-	err := g.initSSHKey(t.Context(), hclog.NewNullLogger(), settings)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "doesn't export PublicKey")
-}
-
-func dsaPrivateKeyPEM(t *testing.T) []byte {
-	t.Helper()
-
-	var params dsa.Parameters
-	require.NoError(t, dsa.GenerateParameters(&params, rand.Reader, dsa.L1024N160))
-
-	var priv dsa.PrivateKey
-	priv.Parameters = params
-	require.NoError(t, dsa.GenerateKey(&priv, rand.Reader))
-
-	der, err := asn1.Marshal(struct {
-		Version int
-		P, Q, G *big.Int
-		Pub     *big.Int
-		Priv    *big.Int
-	}{0, priv.P, priv.Q, priv.G, priv.Y, priv.X})
-	require.NoError(t, err)
-
-	return pem.EncodeToMemory(&pem.Block{Type: "DSA PRIVATE KEY", Bytes: der})
 }

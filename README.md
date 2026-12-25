@@ -35,7 +35,7 @@ The following parameters are supported:
 | `cloud`               | string | Name of the cloud config from clouds.yaml to use |
 | `clouds_config`       | string | Optional. Path to clouds.yaml |
 | `auth_from_env`       | bool   | Optional. Authenticate from the `OS_*` environment variables even when a cloud name is set. Without it a cloud name wins — including one arriving as `OS_CLOUD`. |
-| `name`                | string | **Required.** Names this group's instances and ports. Two configurations sharing it share one namespace and will delete each other's resources, so an empty or space-padded name is refused at startup. |
+| `name`                | string | **Required.** Names this group's instances and ports. Two configurations sharing it share one namespace and will delete each other's resources, so an empty or space-padded name is refused at startup. This includes other forks of the Sardina Systems plugin, which mark their instances the same way: give each its own name. |
 | `nova_microversion`   | string | Optional. Microversion for the Openstack Nova client. Defaults to 2.79 (fine for Train+). `OS_COMPUTE_API_VERSION` overrides this setting. |
 | `boot_time`           | string | Optional. How long to wait for an `ACTIVE` instance to finish booting. Until then the plugin looks for the Cloud-Init or Ignition completion marker in the console log; afterwards the instance counts as ready either way. Unset means no wait and no check. Must not be negative — that would report every `ACTIVE` instance as ready without checking. |
 | `use_ignition`        | bool   | Enable Fedora CoreOS / Flatcar Linux Ignition support |
@@ -567,6 +567,27 @@ idle_time = "30m0s"
 scale_factor = 0.0
 scale_factor_limit = 0
 ```
+
+
+Contributing
+------------
+
+Bug reports, feature requests and pull requests are welcome:
+[open an issue][issues] or send a pull request against `main`. For a bug,
+include the plugin version, the runner log and your `plugin_config` without
+credentials.
+
+Report security problems privately, as described in [SECURITY.md](SECURITY.md),
+not in a public issue.
+
+CI runs these checks on every pull request:
+
+```bash
+go test -race -v ./...   # the race detector is required: some tests only fail under it
+golangci-lint run
+```
+
+[issues]: https://github.com/ezintz/fleeting-plugin-openstack/issues
 
 
 Verifying releases

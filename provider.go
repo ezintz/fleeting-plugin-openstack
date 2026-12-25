@@ -426,7 +426,7 @@ type InstanceGroup struct {
 	NovaMicroversion string        `json:"nova_microversion"` // Microversion for the Nova client
 	ServerSpec       ExtCreateOpts `json:"server_spec"`       // instance creation spec
 	UseIgnition      bool          `json:"use_ignition"`      // Configure keys via Ignition (Fedora CoreOS / Flatcar)
-	BootTimeS        string        `json:"boot_time"`         // optional: wait some time before report machine as available
+	BootTimeS        string        `json:"boot_time"`         // optional: how long to wait for the boot-completion marker
 	BootTime         time.Duration
 	VolumeType       string `json:"volume_type"`
 	VolumeSize       int    `json:"volume_size"`
@@ -743,17 +743,16 @@ func liveServerIDs(instances []servers.Server) map[string]struct{} {
 	return ids
 }
 
-// orphanPortGrace is how long a port is protected purely for being new: how
-// long a recorded creation keeps a name live, and how long a Neutron
-// created_at keeps a port off the sweep.
+// orphanPortGrace is how long a port is protected purely for being new,
+// counted from the creation stamp in its tags (see CreatedTagKey).
 //
 // Age alone is not an ownership signal and must never be treated as one: a
 // build can sit unscheduled — waiting on capacity, on a volume, on
 // Neutron — for far longer than any threshold worth picking, and its port
 // stays unattached the whole time because device_id is written on the compute
-// node. That is what the name checks are for. The grace period covers only
+// node. That is what the creation token is for. The grace period covers only
 // the window they cannot see: between CreatePort and Nova listing the server,
-// nothing carries the name yet.
+// no server carries the token yet.
 const orphanPortGrace = 30 * time.Minute
 
 // orphanPortSweepInterval is the minimum time between sweeps. Update runs
@@ -1099,15 +1098,14 @@ func (g *InstanceGroup) Decrease(ctx context.Context, instances []string) (succe
 	return succeeded, err
 }
 
-// deleteInstance deletes id and cleans up its pre-created ports (matching
-// PortDescription). Port lookup happens before server deletion since
+// deleteInstance deletes id and cleans up the ports pre-created for it: those
+// carrying this group's tags, or its description (see ownsByDescription). Port lookup happens before server deletion since
 // ListPortsByDeviceID needs the still-existing device. A 404 from
 // DeleteServer means id is already gone, which is treated as success so
 // callers don't have to special-case it.
 //
 // Shared by Decrease (runner-requested removal) and Update (the plugin's
-// own cleanup of instances Nova has abandoned; see the ERROR/SHUTOFF/
-// UNKNOWN case there).
+// own cleanup of instances that will not return to service by themselves).
 func (g *InstanceGroup) deleteInstance(ctx context.Context, id string) error {
 	// Collect the ports the plugin pre-created before deleting the server,
 	// so we can clean them up afterwards.
@@ -1237,14 +1235,15 @@ func validateGroupName(name string) error {
 // validateReservedMetadata rejects a server_spec.metadata that collides with
 // the Nova metadata keys the plugin writes onto every instance it creates.
 //
-// createInstance sets both unconditionally, so a configuration that also
+// createInstance overwrites all three, so a configuration that also
 // sets one loses its value with nothing said — the case worth catching,
 // since metadata is read by cloud-init, by policy, and by inventory, and a
 // value that silently never arrives is a long afternoon.
 //
-// InstanceMetadataKey is refused outright. It holds the creation token the
-// orphan sweep reads back to decide whether a port's instance still exists,
-// so the plugin cannot yield it, and it is new enough that no working
+// InstanceMetadataKey and ImageMetadataKey are refused outright. The orphan
+// sweep reads the first back to decide whether a port's instance still exists,
+// and ConnectInfo reads the second to find the image an instance booted from,
+// so the plugin cannot yield either, and both are new enough that no working
 // deployment can be relying on the overwrite.
 //
 // MetadataKey is only warned about. The plugin has always written it and
@@ -2091,8 +2090,8 @@ func (g *InstanceGroup) deletePortRetryingConflict(ctx context.Context, portID s
 }
 
 // ConnectInfo returns the address, account and credentials the runner needs to
-// open a connection to an instance. OS and architecture are taken from the
-// image properties captured when the image was resolved.
+// open a connection to an instance. OS and architecture come
+// from the connector config, or else from the image the instance booted from.
 func (g *InstanceGroup) ConnectInfo(ctx context.Context, instanceID string) (provider.ConnectInfo, error) {
 	srv, err := g.client.GetServer(ctx, instanceID)
 	if err != nil {

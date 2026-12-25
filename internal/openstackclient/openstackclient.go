@@ -608,7 +608,7 @@ func resolveTilde(p string) (string, error) {
 const openStackRequestTimeout = time.Minute
 
 // NewHTTPClient builds the HTTP client used for all OpenStack API calls,
-// applying the TLS configuration from clouds.yaml and wrapping the transport
+// applying the TLS configuration of the credential source and wrapping the transport
 // so gophercloud's request logging is available.
 func NewHTTPClient(tlsCfg *tls.Config) http.Client {
 	// http.DefaultTransport is always *http.Transport in the standard
@@ -928,10 +928,9 @@ func (c *client) recoverLostPort(ctx context.Context, name string, createErr err
 func (c *client) CreatePort(ctx context.Context, networkID, subnetID, name, description string, tags, securityGroups []string) (*ports.Port, error) {
 	opts := ports.CreateOpts{
 		NetworkID: networkID,
-		// The name records which instance the port was pre-created for, so
-		// the orphan sweep can tell a port whose server no longer exists
-		// from one whose server has simply not bound it yet. Neutron port
-		// names are free-form and need not be unique.
+		// The name carries the creation token, the only unique marker a
+		// port has before it is tagged, so recoverLostPort can find it
+		// again when this request's response is lost.
 		Name:        name,
 		Description: description,
 		FixedIPs: []ports.IP{

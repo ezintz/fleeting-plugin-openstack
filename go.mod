@@ -2,9 +2,6 @@ module github.com/ezintz/fleeting-plugin-openstack
 
 go 1.27.5
 
-// https://gist.github.com/mitchellh/90029601268e59a29e64e55bab1c5bdc
-replace github.com/mitchellh/mapstructure => github.com/go-viper/mapstructure v1.6.0
-
 require (
 	github.com/caarlos0/env/v11 v11.3.1
 	github.com/coreos/ignition/v2 v2.21.0

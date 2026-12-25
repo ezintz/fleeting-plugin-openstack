@@ -37,8 +37,8 @@ The following parameters are supported:
 | `auth_from_env`       | bool   | Optional. Authenticate from the `OS_*` environment variables even when a cloud name is set. Without it a cloud name wins — including one arriving as `OS_CLOUD`. |
 | `name`                | string | **Required.** Names this group's instances and ports. Two configurations sharing it share one namespace and will delete each other's resources, so an empty or space-padded name is refused at startup. |
 | `nova_microversion`   | string | Optional. Microversion for the Openstack Nova client. Defaults to 2.79 (fine for Train+). `OS_COMPUTE_API_VERSION` overrides this setting. |
-| `boot_time`           | string | Optional. Maximum wait time for instance to boot up. During that time plugin check Cloud-Init signatures. Must not be negative — that would report every `ACTIVE` instance as ready without checking. |
-| `use_ignition`        | string | Enable Fedora CoreOS / Flatcar Linux Ignition support |
+| `boot_time`           | string | Optional. How long to wait for an `ACTIVE` instance to finish booting. Until then the plugin looks for the Cloud-Init or Ignition completion marker in the console log; afterwards the instance counts as ready either way. Unset means no wait and no check. Must not be negative — that would report every `ACTIVE` instance as ready without checking. |
+| `use_ignition`        | bool   | Enable Fedora CoreOS / Flatcar Linux Ignition support |
 | `server_spec`         | object | Server spec used to create instances. See: [Compute API](https://docs.openstack.org/api-ref/compute/#create-server) |
 | `volume_type`         | string | Optional. Volume type name, must be used in conjunction with `volume_size` |
 | `volume_size`         | int    | Optional. Size of disk volume in gigabytes, must be used in conjunction with `volume_type` |
@@ -131,15 +131,17 @@ the operation is allowed to finish.
 ### Server spec extensions
 
 The `server_spec` block accepts everything the [Compute API][nova] supports,
-plus the following plugin-specific fields. Each `*_name` / `*_from_metadata`
+plus the following plugin-specific fields. `name` must contain exactly one
+integer verb, such as `runner-%d`; the plugin refuses to start otherwise. Each
+`*_name` / `*_from_metadata`
 field is resolved against OpenStack on every VM creation, so renames or new
 image uploads are picked up automatically.
 
 | Field                     | Type   | Description |
 |---------------------------|--------|-------------|
-| `image_name`              | string | Resolve `imageRef` by image name on each VM creation |
-| `image_ref_from_metadata` | string | Resolve `imageRef` by matching an image metadata key |
-| `flavor_name`             | string | Resolve `flavorRef` by flavor name on each VM creation |
+| `image_name`              | string | Resolve `imageRef` by image name on each VM creation. Takes precedence over the other two ways of naming an image |
+| `image_ref_from_metadata` | string | Read `imageRef` from this key of the *runner manager's own* Nova metadata, so the manager has to be an OpenStack instance. Takes precedence over `imageRef` |
+| `flavor_name`             | string | Resolve `flavorRef` by flavor name on each VM creation. Only public flavors are found; name a private one by `flavorRef` |
 
 Three `server_spec.metadata` keys belong to the plugin and are written onto
 every instance it creates:
@@ -345,9 +347,15 @@ port API requires security group **UUIDs**, not names, so when
 | Parameter                | Default  |
 |--------------------------|----------|
 | `os`                     | `linux`  |
+| `arch`                   | `amd64`  |
 | `protocol`               | `ssh`    |
 | `username`               | `unset`  |
 | `use_static_credentials` | `false`  |
+
+`os`, `arch` and `protocol` left unset are taken from the image's `os_type` and
+`architecture` properties where it has them. Without `use_ignition` the plugin
+cannot install a key of its own and refuses to start unless
+`use_static_credentials = true`.
 
 When `username` is left unset, the plugin falls back to the image's
 `os_admin_user` metadata property. The same account is used both to
@@ -356,9 +364,9 @@ so the two cannot drift apart. If neither is set, the plugin fails with a
 clear error rather than silently using the wrong user.
 
 The image is read at startup, whichever way `server_spec` names it —
-`image_ref`, `image_name` or `image_ref_from_metadata` — so instances that
+`imageRef`, `image_name` or `image_ref_from_metadata` — so instances that
 were already running when the runner restarted can be connected to before
-any new one is created. An `image_ref` that cannot be read still fails
+any new one is created. An `imageRef` that cannot be read still fails
 startup, since it names an image by ID and getting that wrong is a
 configuration error. The two indirect forms only warn: every create
 resolves them again, so a Glance that is briefly unavailable does not
@@ -396,15 +404,17 @@ this and is used for both fields.
 
 Besides the instances GitLab Runner asks it to remove, the plugin deletes
 any instance in its group that Nova reports as `ERROR`, `SHUTOFF`,
-`UNKNOWN` or `DELETED`. The runner never issues a removal for these on its
-own initiative, so without this they would sit in the tenant consuming
-quota forever.
+`UNKNOWN`, `DELETED`, `SOFT_DELETED`, `SUSPENDED`, `SHELVED`,
+`SHELVED_OFFLOADED`, `PAUSED`, `RESCUE` or `VERIFY_RESIZE`. None of these
+returns to service without someone acting on it, and the runner never issues a
+removal for them on its own initiative, so without this they would sit in the
+tenant consuming quota forever.
 
 Note this includes an instance that was stopped rather than broken — by a
-guest-initiated shutdown, a host evacuation, or an `openstack server stop`.
+guest-initiated shutdown, a host evacuation, or an operator running
+`openstack server stop`, `pause`, `suspend`, `shelve`, `rescue` or `resize`.
 CI workers are ephemeral, so there is nothing to preserve, but don't use a
-group's `name` metadata tag on an instance you intend to stop and restart
-by hand.
+group's `name` metadata tag on an instance you intend to work on by hand.
 
 
 OpenStack setup
@@ -489,7 +499,7 @@ max_instances = 16
 # NOTE: If you manually download plugin and place it into your PATH:
 # plugin = "fleeting-plugin-openstack"
 # Or just run `gitlab-runner fleeting install` and it'll download OCI image automatically.
-plugin = "ghcr.io/ezintz/fleeting-plugin-openstack:0.35.0"
+plugin = "ghcr.io/ezintz/fleeting-plugin-openstack:0.35.1"
 
 [runners.autoscaler.plugin_config]
 cloud = "runner"
@@ -571,17 +581,17 @@ signatures are recorded in the public [Rekor][rekor] transparency log.
 
 ```bash
 # Download the binary and its provenance from the release
-gh release download v0.35.0 --repo ezintz/fleeting-plugin-openstack \
+gh release download v0.35.1 --repo ezintz/fleeting-plugin-openstack \
   --pattern 'fleeting-plugin-openstack-linux-amd64*'
 
 slsa-verifier verify-artifact \
   --provenance-path fleeting-plugin-openstack-linux-amd64.intoto.jsonl \
   --source-uri github.com/ezintz/fleeting-plugin-openstack \
-  --source-tag v0.35.0 \
+  --source-tag v0.35.1 \
   fleeting-plugin-openstack-linux-amd64
 ```
 
-Releases after v0.35.0 also carry `checksums.txt` (SHA-256 of every binary,
+Releases from v0.35.1 on also carry `checksums.txt` (SHA-256 of every binary,
 provenance file and SBOM) and one SPDX SBOM per binary (`*.spdx.json`). The
 checksums catch a damaged download; only the provenance check above proves
 where the binary was built.
@@ -592,11 +602,11 @@ where the binary was built.
 cosign verify \
   --certificate-identity-regexp 'https://github.com/ezintz/fleeting-plugin-openstack/.github/workflows/release.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/ezintz/fleeting-plugin-openstack:0.35.0
+  ghcr.io/ezintz/fleeting-plugin-openstack:0.35.1
 ```
 
-Up to and including 0.35.0 only the exact `X.Y.Z` tags are signed. From the
-release after it, the moving tags (`latest`, `X`, `X.Y`) point at the same
+Up to and including 0.35.0 only the exact `X.Y.Z` tags are signed. From
+0.35.1 on, the moving tags (`latest`, `X`, `X.Y`) point at the same
 signed image.
 
 Pin to an immutable digest in production (`...@sha256:...`) instead of a

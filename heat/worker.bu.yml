@@ -2,12 +2,7 @@
 variant: flatcar
 version: 1.1.0
 
-passwd:
-  users:
-    - name: core
-      ssh_authorized_keys:
-        - $DYNAMICPUBKEY
-
+# With use_ignition the plugin adds the login user and its SSH key itself.
 storage:
   files:
     - path: /etc/flatcar/update.conf

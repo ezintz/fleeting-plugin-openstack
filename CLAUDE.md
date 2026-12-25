@@ -16,7 +16,7 @@ golangci-lint run              # lint (config in .golangci.yml; use the version 
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...  # known vulnerabilities reachable from this code
 ```
 
-There is no Makefile. CI is four independent GitHub Actions workflows (`test.yml`, `lint.yml`, `build.yaml`, `vulncheck.yml`), each running the equivalent command above.
+There is no Makefile. CI is four independent GitHub Actions workflows (`test.yml`, `lint.yml`, `build.yaml`, `vulncheck.yml`), each running the equivalent command above. A fifth, `grype.yml`, scans the linux/amd64 binary with Grype: a fresh build on pull requests and `main`, the latest release every day. It does not gate releases.
 
 The Go version lives only in the `go` line of `go.mod`. Do not move it to a `toolchain` line: the release builder (`slsa-github-generator`) installs the version `go` names and ignores `toolchain`.
 

@@ -1,0 +1,87 @@
+name: Grype
+
+# govulncheck only reports vulnerable code that the plugin can reach. This scans
+# the binary users download, with everything compiled into it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Scans the latest release instead of a build of the current commit, because a
+  # vulnerability can become known after the release that contains it. The fix is
+  # a new release.
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan linux/amd64 binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # to upload the results
+    env:
+      BINARY: fleeting-plugin-openstack-linux-amd64
+      PUBLISHED: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: env.PUBLISHED == 'false'
+        with:
+          go-version-file: go.mod
+
+      # Same flags as .slsa-goreleaser/linux-amd64.yml, which only the release
+      # builder can read.
+      - name: Build the binary
+        if: env.PUBLISHED == 'false'
+        env:
+          CGO_ENABLED: 0
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          pkg=github.com/ezintz/fleeting-plugin-openstack
+          go build -trimpath \
+            -ldflags "-s -w -X $pkg.Version=0.0.0-scan -X $pkg.Revision=$GITHUB_SHA -X $pkg.BuildUser=grype.yml" \
+            -o "$RUNNER_TEMP/$BINARY" ./cmd/fleeting-plugin-openstack
+
+      - name: Download the latest release
+        if: env.PUBLISHED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern "$BINARY" --dir "$RUNNER_TEMP"
+
+      - id: grype
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          # Dependabot does not update this version.
+          grype-version: v0.124.0
+
+      - name: Scan the binary
+        id: scan
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+        run: |
+          "$GRYPE" "file:$RUNNER_TEMP/$BINARY" --only-fixed --fail-on high \
+            --output table --output sarif=grype.sarif
+
+      # The token of a pull request from a fork cannot write security events.
+      # `head.repo.fork` would not tell: this repository is a fork itself.
+      - name: Upload the results to code scanning
+        if: >-
+          !cancelled() && steps.scan.outcome != 'skipped' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: grype.sarif
+          # A release and a fresh build must not close each other's alerts.
+          category: grype-${{ env.PUBLISHED == 'true' && 'published' || 'build' }}-linux-amd64
